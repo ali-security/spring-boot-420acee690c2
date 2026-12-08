@@ -16,7 +16,19 @@
 
 package org.springframework.boot.autoconfigure.cassandra;
 
+import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.security.KeyStore;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicReference;
+
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLEngineResult.HandshakeStatus;
+import javax.net.ssl.SSLException;
+import javax.net.ssl.TrustManagerFactory;
 
 import com.datastax.oss.driver.api.core.CqlIdentifier;
 import com.datastax.oss.driver.api.core.CqlSession;
@@ -25,6 +37,8 @@ import com.datastax.oss.driver.api.core.config.DefaultDriverOption;
 import com.datastax.oss.driver.api.core.config.DriverConfig;
 import com.datastax.oss.driver.api.core.config.DriverConfigLoader;
 import com.datastax.oss.driver.api.core.config.DriverExecutionProfile;
+import com.datastax.oss.driver.api.core.ssl.ProgrammaticSslEngineFactory;
+import com.datastax.oss.driver.internal.core.metadata.DefaultEndPoint;
 import com.datastax.oss.driver.internal.core.session.throttling.ConcurrencyLimitingRequestThrottler;
 import com.datastax.oss.driver.internal.core.session.throttling.PassThroughRequestThrottler;
 import com.datastax.oss.driver.internal.core.session.throttling.RateLimitingRequestThrottler;
@@ -34,6 +48,8 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -58,6 +74,171 @@ class CassandraAutoConfigurationTests {
 			CqlSessionBuilder secondBuilder = context.getBean(CqlSessionBuilder.class);
 			assertThat(secondBuilder).hasFieldOrPropertyWithValue("keyspace", null);
 		});
+	}
+
+	@Test
+	void cqlSessionBuilderWithoutSsl() {
+		this.contextRunner.run((context) -> {
+			CqlSessionBuilder builder = context.getBean(CqlSessionBuilder.class);
+			assertThat(builder).extracting("programmaticArgumentsBuilder.sslEngineFactory").isNull();
+		});
+	}
+
+	@Test
+	void cqlSessionBuilderWithSslEnabled() {
+		this.contextRunner.withPropertyValues("spring.data.cassandra.ssl=true").run((context) -> {
+			CqlSessionBuilder builder = context.getBean(CqlSessionBuilder.class);
+			assertThat(builder).extracting("programmaticArgumentsBuilder.sslEngineFactory")
+					.isInstanceOf(ProgrammaticSslEngineFactory.class)
+					.hasFieldOrPropertyWithValue("requireHostnameValidation", true);
+		});
+	}
+
+	@Test
+	void cqlSessionBuilderWithSslEnabledAndVerifyHostnameDisabled() {
+		this.contextRunner
+				.withPropertyValues("spring.data.cassandra.ssl=true", "spring.data.cassandra.ssl-verify-hostname=false")
+				.run((context) -> {
+					CqlSessionBuilder builder = context.getBean(CqlSessionBuilder.class);
+					assertThat(builder).extracting("programmaticArgumentsBuilder.sslEngineFactory")
+							.isInstanceOf(ProgrammaticSslEngineFactory.class)
+							.hasFieldOrPropertyWithValue("requireHostnameValidation", false);
+				});
+	}
+
+	@Test
+	void cqlSessionBuilderWithSslEnabledCreatesEngineThatVerifiesHostname() {
+		this.contextRunner.withPropertyValues("spring.data.cassandra.ssl=true").run((context) -> {
+			SSLEngine engine = createSslEngine(context.getBean(CqlSessionBuilder.class), "cassandra.example.com");
+			assertThat(engine.getUseClientMode()).isTrue();
+			assertThat(engine.getPeerHost()).isEqualTo("cassandra.example.com");
+			assertThat(engine.getPeerPort()).isEqualTo(9042);
+			assertThat(engine.getSSLParameters().getEndpointIdentificationAlgorithm()).isEqualTo("HTTPS");
+		});
+	}
+
+	@Test
+	void cqlSessionBuilderWithVerifyHostnameDisabledCreatesEngineThatDoesNotVerifyHostname() {
+		this.contextRunner
+				.withPropertyValues("spring.data.cassandra.ssl=true", "spring.data.cassandra.ssl-verify-hostname=false")
+				.run((context) -> {
+					SSLEngine engine = createSslEngine(context.getBean(CqlSessionBuilder.class),
+							"cassandra.example.com");
+					assertThat(engine.getUseClientMode()).isTrue();
+					assertThat(engine.getSSLParameters().getEndpointIdentificationAlgorithm()).isNull();
+				});
+	}
+
+	@Test
+	void sslHandshakeWithTrustedCertificateIssuedForAnotherHostIsRejected() throws Exception {
+		SSLContext sslContext = createTestSslContext();
+		SSLEngine client = createSslEngine(sslContext, "cassandra.example.com");
+		SSLEngine server = createServerSslEngine(sslContext);
+		assertThatThrownBy(() -> handshake(client, server)).isInstanceOf(SSLException.class)
+				.hasStackTraceContaining("No subject alternative DNS name matching cassandra.example.com");
+	}
+
+	@Test
+	void sslHandshakeWithTrustedCertificateIssuedForSameHostIsAccepted() throws Exception {
+		SSLContext sslContext = createTestSslContext();
+		SSLEngine client = createSslEngine(sslContext, "localhost");
+		handshake(client, createServerSslEngine(sslContext));
+		assertThat(client.getSession().getPeerCertificates()).hasSize(1);
+	}
+
+	@Test
+	void sslHandshakeWithCertificateForAnotherHostIsAcceptedWhenHostnameVerificationIsDisabled() throws Exception {
+		SSLContext sslContext = createTestSslContext();
+		SSLEngine client = createSslEngine(sslContext, "cassandra.example.com",
+				"spring.data.cassandra.ssl-verify-hostname=false");
+		handshake(client, createServerSslEngine(sslContext));
+		assertThat(client.getSession().getPeerCertificates()).hasSize(1);
+	}
+
+	private SSLEngine createSslEngine(CqlSessionBuilder builder, String host) {
+		Object factory = ReflectionTestUtils
+				.getField(ReflectionTestUtils.getField(builder, "programmaticArgumentsBuilder"), "sslEngineFactory");
+		assertThat(factory).isInstanceOf(ProgrammaticSslEngineFactory.class);
+		return ((ProgrammaticSslEngineFactory) factory)
+				.newSslEngine(new DefaultEndPoint(InetSocketAddress.createUnresolved(host, 9042)));
+	}
+
+	private SSLEngine createSslEngine(SSLContext defaultSslContext, String host, String... properties)
+			throws Exception {
+		SSLContext previousDefaultSslContext = SSLContext.getDefault();
+		SSLContext.setDefault(defaultSslContext);
+		try {
+			AtomicReference<SSLEngine> engine = new AtomicReference<>();
+			this.contextRunner.withPropertyValues("spring.data.cassandra.ssl=true").withPropertyValues(properties)
+					.run((context) -> engine.set(createSslEngine(context.getBean(CqlSessionBuilder.class), host)));
+			assertThat(engine.get()).isNotNull();
+			return engine.get();
+		}
+		finally {
+			SSLContext.setDefault(previousDefaultSslContext);
+		}
+	}
+
+	private SSLContext createTestSslContext() throws Exception {
+		KeyStore keyStore = KeyStore.getInstance("JKS");
+		try (InputStream inputStream = new ClassPathResource("test.jks", getClass()).getInputStream()) {
+			keyStore.load(inputStream, "secret".toCharArray());
+		}
+		KeyManagerFactory keyManagerFactory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+		keyManagerFactory.init(keyStore, "secret".toCharArray());
+		TrustManagerFactory trustManagerFactory = TrustManagerFactory
+				.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+		trustManagerFactory.init(keyStore);
+		SSLContext sslContext = SSLContext.getInstance("TLS");
+		sslContext.init(keyManagerFactory.getKeyManagers(), trustManagerFactory.getTrustManagers(), null);
+		return sslContext;
+	}
+
+	private SSLEngine createServerSslEngine(SSLContext sslContext) {
+		SSLEngine engine = sslContext.createSSLEngine();
+		engine.setUseClientMode(false);
+		return engine;
+	}
+
+	private void handshake(SSLEngine client, SSLEngine server) throws SSLException {
+		ByteBuffer empty = ByteBuffer.allocate(0);
+		ByteBuffer clientToServer = ByteBuffer.allocate(client.getSession().getPacketBufferSize());
+		ByteBuffer serverToClient = ByteBuffer.allocate(server.getSession().getPacketBufferSize());
+		ByteBuffer clientApplicationData = ByteBuffer.allocate(client.getSession().getApplicationBufferSize());
+		ByteBuffer serverApplicationData = ByteBuffer.allocate(server.getSession().getApplicationBufferSize());
+		client.beginHandshake();
+		server.beginHandshake();
+		for (int i = 0; i < 1000; i++) {
+			if (isHandshakeComplete(client) && isHandshakeComplete(server)) {
+				return;
+			}
+			client.wrap(empty, clientToServer);
+			runDelegatedTasks(client);
+			server.wrap(empty, serverToClient);
+			runDelegatedTasks(server);
+			clientToServer.flip();
+			serverToClient.flip();
+			client.unwrap(serverToClient, clientApplicationData);
+			runDelegatedTasks(client);
+			server.unwrap(clientToServer, serverApplicationData);
+			runDelegatedTasks(server);
+			clientToServer.compact();
+			serverToClient.compact();
+		}
+		throw new IllegalStateException("SSL handshake did not complete");
+	}
+
+	private boolean isHandshakeComplete(SSLEngine engine) {
+		HandshakeStatus status = engine.getHandshakeStatus();
+		return status == HandshakeStatus.NOT_HANDSHAKING || status == HandshakeStatus.FINISHED;
+	}
+
+	private void runDelegatedTasks(SSLEngine engine) {
+		Runnable task = engine.getDelegatedTask();
+		while (task != null) {
+			task.run();
+			task = engine.getDelegatedTask();
+		}
 	}
 
 	@Test
