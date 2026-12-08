@@ -1,0 +1,125 @@
+name: "Seal build"
+
+# Authored for the sealed build: upstream 2.7.0 builds and tests on Concourse (ci/pipeline.yml,
+# ci/scripts/build-project.sh: ./gradlew --no-daemon --max-workers=4 build on JDK 8), not on
+# GitHub Actions. This job mirrors that build, scoped to the spring-boot-autoconfigure module
+# (the published artifact): its jar plus its full test suite. The JDK is the one upstream's CI
+# image installs (ci/images/get-jdk-url.sh).
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Gradle test task selector, e.g. ':spring-boot-project:spring-boot-autoconfigure:test --tests FooTests'; empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  GRADLE_OPTS: -Dorg.gradle.internal.launcher.welcomeMessageEnabled=false
+  CI: "true"
+  # Testcontainers' Ryuk reaper and startup checks do not work against the runner's Docker
+  # engine; containers are torn down with the job anyway.
+  TESTCONTAINERS_RYUK_DISABLED: "true"
+  TESTCONTAINERS_CHECKS_DISABLE: "true"
+
+jobs:
+  build:
+    name: "Build jar + test (Linux, JDK 8)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8.0.332+9"
+          cache: gradle
+      - name: Prepare fork build (repo.spring.io is no longer anonymously readable)
+        shell: bash
+        run: bash .github/seal-prepare.sh
+      # Testcontainers 1.17 (docker-java) talks Docker API 1.32, below the minimum the runner's
+      # Docker engine accepts by default, so every @Testcontainers(disabledWithoutDocker = true)
+      # class would be skipped. Let dockerd accept the older API version and check it answers.
+      - name: Allow Docker API version used by Testcontainers
+        shell: bash
+        run: |
+          sudo mkdir -p /etc/systemd/system/docker.service.d
+          printf '[Service]\nEnvironment=DOCKER_MIN_API_VERSION=1.24\n' | sudo tee /etc/systemd/system/docker.service.d/min-api.conf
+          sudo systemctl daemon-reload
+          sudo systemctl restart docker
+          docker version
+          curl -sSf --unix-socket /var/run/docker.sock http://localhost/v1.32/version
+      # Pull the images the autoconfigure integration tests start (DockerImageNames in
+      # spring-boot-test-support, Elasticsearch at the managed 7.17.3) up front, so a pull problem
+      # surfaces here rather than inside a test.
+      - name: Pre-pull Testcontainers images
+        shell: bash
+        run: |
+          for image in cassandra:3.11.10 couchbase/server:6.5.1 docker.elastic.co/elasticsearch/elasticsearch:7.17.3 \
+              mongo:4.0.23 neo4j:4.0 redis:4.0.14; do
+            if ! docker pull --quiet "$image"; then echo "PULL FAILED: $image"; fi
+          done
+          docker images
+      # Elasticsearch 7.17.3 runs on its bundled JDK 18, whose container support throws an NPE in
+      # cgroup v2 detection on the runner's host (JDK 18 never got the JDK-8286212 fix), so the node
+      # exits with status 1 at startup and every Elasticsearch integration class waits out its
+      # Testcontainers startup timeout. Re-tag the image locally with container support switched
+      # off for every JVM in it (Testcontainers uses the local image), and smoke-test it. The
+      # launcher JVMs (JvmOptionsParser, keystore CLI) crash too and never read jvm.options, and the
+      # ES scripts unset JAVA_TOOL_OPTIONS, so the bundled java binary is wrapped to add the flag.
+      - name: Elasticsearch image for the cgroup v2 runner
+        shell: bash
+        run: |
+          image=docker.elastic.co/elasticsearch/elasticsearch:7.17.3
+          mkdir -p "$RUNNER_TEMP/es-image"
+          cat > "$RUNNER_TEMP/es-image/Dockerfile" <<EOF
+          FROM $image
+          USER root
+          RUN mv /usr/share/elasticsearch/jdk/bin/java /usr/share/elasticsearch/jdk/bin/java.real \\
+           && printf '#!/bin/sh\nexec /usr/share/elasticsearch/jdk/bin/java.real -XX:-UseContainerSupport "\$@"\n' > /usr/share/elasticsearch/jdk/bin/java \\
+           && chmod 755 /usr/share/elasticsearch/jdk/bin/java
+          USER 1000:0
+          EOF
+          cat "$RUNNER_TEMP/es-image/Dockerfile"
+          docker build -t "$image" "$RUNNER_TEMP/es-image"
+          docker run --rm --entrypoint /usr/share/elasticsearch/jdk/bin/java "$image" -version
+          docker run -d --name es-smoke -p 19200:9200 -e discovery.type=single-node "$image"
+          for i in $(seq 1 90); do
+            if curl -sf http://localhost:19200/; then break; fi
+            sleep 2
+          done
+          docker logs es-smoke 2>&1 | tail -n 60
+          curl -sSf http://localhost:19200/
+          docker rm -f es-smoke
+      # Hazelcast 5.1 discovery auto-detection (used by the test hazelcast.xml, which disables
+      # tcp-ip and multicast) detects the Azure instance-metadata endpoint on GitHub-hosted runners
+      # and switches member and client to Azure discovery; the client then never finds the member
+      # and HazelcastAutoConfigurationClientTests hangs. Block the metadata endpoint for the tests.
+      - name: Block cloud instance-metadata endpoint
+        shell: bash
+        run: sudo iptables -I OUTPUT -d 169.254.169.254 -j REJECT
+      - name: Build jar and run tests
+        shell: bash
+        run: |
+          # Diagnostics for a wedged test JVM: after 22 minutes dump running containers and the
+          # test worker's threads into the log (the suite normally finishes well before that).
+          ( sleep 1320; echo "=== WATCHDOG: tests still running after 22 min ==="; docker ps -a
+            for pid in $(jps -l | awk '/GradleWorkerMain/ {print $1}'); do jstack "$pid"; done ) &
+          WATCHDOG_PID=$!
+          trap 'kill "$WATCHDOG_PID" 2>/dev/null' EXIT
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-daemon --max-workers=4 --no-build-cache --console=plain -I "$RUNNER_TEMP/test-results.gradle" \
+              :spring-boot-project:spring-boot-autoconfigure:jar ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-daemon --max-workers=4 --no-build-cache --console=plain -I "$RUNNER_TEMP/test-results.gradle" \
+              :spring-boot-project:spring-boot-autoconfigure:jar \
+              :spring-boot-project:spring-boot-autoconfigure:test
+          fi
+      - name: Unblock cloud instance-metadata endpoint
+        if: always()
+        shell: bash
+        run: sudo iptables -D OUTPUT -d 169.254.169.254 -j REJECT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spring-boot-autoconfigure-jar
+          path: spring-boot-project/spring-boot-autoconfigure/build/libs/spring-boot-autoconfigure-2.7.0.jar
+          if-no-files-found: error
